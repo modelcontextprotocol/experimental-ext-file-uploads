@@ -13,7 +13,7 @@ stay out of model context and out of JSON-RPC messages. Maintained by the
 
 A server marks file arguments in a tool's input schema. Each file argument contains its metadata
 and optional base64 data. When data is absent from a non-empty file, the server rejects the call or requests an upload.
-The client uploads the bytes and retries with unchanged arguments. A tool returns a file by listing a download target in the result's `_meta`.
+The client uploads the bytes and retries with unchanged arguments, or, if the server says the storage completes the call on upload, builds the result from the upload responses. A tool returns a file by listing a download target in the result's `_meta`.
 
 The draft is in [`specification/draft/file-uploads.md`](specification/draft/file-uploads.md).
 The reference implementation will live in this repository.
