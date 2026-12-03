@@ -23,7 +23,9 @@ A client has two options for uploading a file:
 - **Inline**: The client sends a small file in the tool call.
 - **Out of band**: The client calls the tool with the file's metadata. The server either returns an
   upload target or rejects the call based on the metadata. If the server returns a target, the
-  client uploads the bytes and retries the call.
+  client uploads the bytes and retries the call. If the storage commits each file when it accepts
+  the upload, the server can instead let the client complete the call from the storage responses,
+  without a retry.
 
 To download a file, the client fetches it from a download target that the tool lists in its result.
 
@@ -46,8 +48,8 @@ This revision applies to tools. Resource behavior is unchanged from the base pro
 - **Logical call**: An initial `tools/call` request and its retries, on one hop. A gateway's call to
   a server is a separate logical call from its caller's call to the gateway.
 
-In [Transfer](#transfer), [Downloads](#downloads), and [Targets](#targets), client means the
-component that performs the transfer.
+In [Transfer](#transfer), [Completing on Upload](#completing-on-upload), [Downloads](#downloads),
+and [Targets](#targets), client means the component that performs the transfer.
 
 ### Capabilities
 
@@ -81,6 +83,9 @@ The settings object has the following fields:
 
 - `upload` _(optional)_: The sender supports out-of-band uploads and the `upload_required` result
   type.
+- `upload.completion` _(optional, clients only)_: The completion modes the client supports besides
+  the default, as an array. This revision defines `"on_upload"`. See [Completing on
+  Upload](#completing-on-upload).
 - `download` _(optional, clients only)_: The client accepts download targets.
 - `maxInlineBytes` _(optional, servers only)_: The largest total decoded size of inline `data`
   values the server accepts in one request. If `0` or absent, the server does not accept inline
@@ -134,6 +139,12 @@ sequenceDiagram
             Note over S: Confirm with storage that the bytes arrived
             Note over S: Finalize if needed, then run the tool
             S-->>H: CallToolResult
+        else Accepted, completed on upload
+            S-->>H: upload_required {uploads, completion: on_upload, requestState}
+            H->>T: PUT or POST bytes
+            Note over T: Storage commits the file
+            T-->>H: Response with status and body
+            Note over H: Build the CallToolResult from the responses, with no retry
         end
     end
     H-->>M: Result, with no target
@@ -338,6 +349,13 @@ interface UploadRequiredResult extends Result {
   uploads: UploadTarget[];
   /** Opaque to the client, which echoes it on the retry. */
   requestState: string;
+  /**
+   * Who completes the call. "on_call", the default: the server, on the retry. "on_upload": the
+   * storage, when it accepts each upload. See Completing on Upload.
+   */
+  completion?: "on_call" | "on_upload";
+  /** With "on_upload" only. Content the client puts first in the result it builds. */
+  completionContent?: ContentBlock[];
 }
 
 interface UploadTarget {
@@ -413,6 +431,9 @@ Servers:
   [MRTR](https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/mrtr) requires of an
   `InputRequiredResult`.
 - **MUST NOT** allow a target to remain valid after the `requestState` it was issued under expires.
+- **MUST NOT** return `completion: "on_upload"` unless the request declared it in
+  `upload.completion` and every target meets the conditions in [Completing on
+  Upload](#completing-on-upload).
 
 A server issuing targets for large files **SHOULD** choose a `requestState` lifetime that covers a
 transfer started at `expiresAt`, plus the retry.
@@ -450,7 +471,12 @@ Clients:
   automatically resend a `POST` unless they know the target did not apply it.
 - **MUST** treat the call as failed if they receive a second upload request in the logical
   call, and **MUST NOT** transfer to its targets or retry the call.
+- **MUST** fail the call if `completion` is present with a value other than `"on_call"` or
+  `"on_upload"`, or is `"on_upload"` and the request did not declare it.
 - **MUST** finish the upload flow without returning control to the model.
+
+If `completion` is `"on_upload"`, clients complete the call as [Completing on
+Upload](#completing-on-upload) specifies instead, and the next paragraph does not apply.
 
 Clients **MUST** send the retry only if every requested file received a `2xx` response. If a target
 is rejected, a transfer fails, or the user cancels, the client **MUST NOT** send the retry, and
@@ -462,6 +488,8 @@ A client that tries again after giving up, or that sends a changed file, starts 
 It **MUST NOT** reuse an earlier target or `requestState`.
 
 #### Retry
+
+This section applies when the upload request's `completion` is absent or `"on_call"`.
 
 When retrying, the client sends a new JSON-RPC `id`, the same tool name and arguments, and echoes
 `requestState` exactly. Clients **MUST NOT** inspect or modify it. Sending `requestState` states
@@ -572,6 +600,92 @@ an unconfirmed file. The server **MUST** remove the file if a later check or fin
 **SHOULD** remove it if no retry reaches step 5 before the latest `requestState` bound to the file
 expires, for example with a storage lifecycle rule. A storage step that anyone holding the target
 can trigger, such as a commit, counts as the target writing where that step writes.
+
+With `completion: "on_upload"`, no bytes wait for a retry, so this section does not apply. Targets
+write to the final destination under the conditions in [Completing on
+Upload](#completing-on-upload).
+
+#### Completing on Upload
+
+Some storage commits a file when it accepts the upload, in one request. For example, a single
+`POST` creates the file and returns its identifier. For such storage, a retry could only report
+what the uploads already did. The server can instead return `completion: "on_upload"` in the upload
+request, and the client completes the call from the storage responses, without a retry.
+
+A server **MUST** return `completion: "on_upload"` only if, for every target:
+
+- A `2xx` response means the storage committed the file in its final form, and that file's part of
+  the tool is complete.
+- Any other response means the storage made no change for that file.
+- The storage enforces the declared `size`, and `digest` if the tool's schema requires it. A tool
+  that restricts type also needs the storage to enforce the type.
+
+The server **SHOULD** make every check it can on the metadata, as [Initial Call](#initial-call)
+describes, because it does not see the call again. It **MAY** set `completionContent` to content
+that describes the completed call, such as the destination. A tool that does work after the bytes
+arrive, such as processing the file, creating a task, or asking for input, uses `"on_call"`.
+
+Clients:
+
+- **MUST NOT** send the retry.
+- **MUST** read the body of each upload response, up to 64 KiB, and use `null` for a body that is
+  larger or is not JSON.
+- **SHOULD** continue the other transfers when one fails, and **MUST** stop the remaining transfers
+  if the user cancels.
+- **MUST**, once every transfer has ended, build a `CallToolResult` as described below and return
+  it without a further request to the server.
+- **MUST NOT** include a target's `url`, `path`, `headers`, or `form` in the result.
+- **MUST NOT** restart the call automatically after a file is `unknown`. A new call needs the
+  approval described in [Initial Call](#initial-call).
+
+Each file gets one status:
+
+- `completed`: The target returned a `2xx` response.
+- `failed`: The target returned another response, or the client rejected the target, did not send
+  the transfer, or stopped it before sending any bytes.
+- `unknown`: The client sent bytes and received no response, so the storage may have committed the
+  file.
+
+The client puts `completionContent` first in `content`, then one text item for each file that is
+not `completed`, naming the file and its status. For a call with two files, `file-1` (`a.pdf`) and
+`file-2` (`b.pdf`), where the storage rejects `b.pdf`:
+
+```json
+{
+  "resultType": "complete",
+  "isError": false,
+  "content": [
+    { "type": "text", "text": "Destination: folder Q3 reports." },
+    { "type": "text", "text": "b.pdf: failed (HTTP 409)." }
+  ],
+  "structuredContent": {
+    "uploads": [
+      {
+        "fileId": "file-1",
+        "status": "completed",
+        "httpStatus": 201,
+        "body": { "id": "1234" }
+      },
+      {
+        "fileId": "file-2",
+        "status": "failed",
+        "httpStatus": 409,
+        "body": { "error": "name_conflict" }
+      }
+    ]
+  }
+}
+```
+
+`structuredContent.uploads` lists every file in `uploads` order. `httpStatus` is `null` when the
+client received no response. `isError` is `true` when no file is `completed`. A tool that declares
+an `outputSchema` **MUST NOT** use `"on_upload"` unless the schema accepts this `structuredContent`.
+A host **MUST** tell the user or model each file's status, and that an `unknown` file may have been
+stored.
+
+Because the result comes from the storage responses, a lost MCP response cannot leave the outcome
+unknown. Only a lost upload response can, and only for that file. A server **MUST** answer a retry
+of a call it answered with `completion: "on_upload"` as it answers a consumed `requestState`.
 
 ### Downloads
 
@@ -759,6 +873,8 @@ upstream. To its caller, it is a target. A relay:
   that `fileId` names.
 - **MUST NOT** answer `2xx` until the original target has, and **MUST** abort a streamed response
   without completing it if the transfer or a check fails.
+- **MUST**, for an upload request with `completion: "on_upload"`, answer each transfer with the
+  original target's status and body, so its caller can build the result.
 - **MUST** check `size`, and `digest` if present, on whole-file responses, and **MAY** skip them on
   range responses.
 - **MUST** pass `size` and `digest` through unchanged unless it changes a download's bytes, and then
@@ -799,6 +915,9 @@ this extension sees an object argument it cannot populate correctly. Servers **S
 with `x-mcp-file`, or list a variant that takes the file another way, for requests that did not
 declare this extension.
 
+Completing on upload is opt-in. A server returns `completion: "on_upload"` only to a request that
+declared it, so other clients keep the retry flow.
+
 ## Security Implications
 
 Clients and servers **MUST** redact target URLs, target headers, `form` fields, `requestState`, and
@@ -835,6 +954,15 @@ A target that stays writable lets anyone holding it replace the file with same-s
 pre-signed URLs often cannot be revoked. Servers rely on short lifetimes, targets that accept one
 write, or a copy of the confirmed bytes. A tool can also require `digest`.
 
+### Storage-Side Checks
+
+With `completion: "on_upload"`, the server never confirms the bytes, so the storage's checks are
+the only ones. Servers **SHOULD** have the storage verify `digest`, for example with a
+`Repr-Digest` header in the `headers` of a target without `form`, and **SHOULD** use `"on_call"`
+for a tool that needs a check the storage cannot make. An upload response body is data from storage
+the server chose, and the model receives it with the trust of a tool result. The 64 KiB limit and
+the rule against targets in the result limit what it can carry.
+
 ### Secret URLs
 
 A URL that carries its own authorization is a secret for as long as it is valid. Servers **SHOULD**
@@ -860,7 +988,7 @@ The reference implementation will include a TypeScript SDK branch with the uploa
 client transfer helper, a reference server in front of an object store, and conformance scenarios
 for inline transfer, out-of-band transfer, a `form` target, target rejection, rejection on metadata,
 a failed transfer with no retry, a size mismatch, a consumed `requestState`, a second upload
-request, and a download.
+request, completing on upload with one failed file, and a download.
 
 ## Open Questions
 
@@ -887,6 +1015,11 @@ request, and a download.
    required digest would detect same-size replacement for every file, but it makes clients read each
    file twice, browsers cannot hash a large file natively, and most backends need a full server
    read. Should it be required?
+8. **Completion placement.** `completion` applies to every target in an upload request. Should it
+   be set per target instead, so one call can mix targets that complete on upload with targets
+   that complete on the retry?
+9. **Storage digests.** Some storage that commits on upload verifies a hash other than SHA-256.
+   Should the server be able to name the algorithm the storage checks?
 
 ## Future Work
 
