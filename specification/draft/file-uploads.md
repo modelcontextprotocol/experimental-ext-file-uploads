@@ -81,6 +81,7 @@ The settings object has the following fields:
 
 - `upload` _(optional)_: The sender supports out-of-band uploads and the `upload_required` result
   type.
+  - `append` _(optional)_: The sender supports [append uploads](#append-uploads).
 - `download` _(optional, clients only)_: The client accepts download targets.
 - `maxInlineBytes` _(optional, servers only)_: The largest total decoded size of inline `data`
   values the server accepts in one request. If `0` or absent, the server does not accept inline
@@ -96,6 +97,9 @@ Clients:
 - **MUST NOT** use this extension with a server that did not advertise it.
 - **MUST NOT** send inline `data` above `maxInlineBytes` in total, treating an absent value as `0`.
 - **MUST NOT** send a file out of band to a server that did not advertise `upload`.
+
+Servers **MUST NOT** return an `append` target unless the request declared `upload.append` and they
+advertised it.
 
 `maxInlineBytes` limits the total of all inline files in one request, and `x-mcp-file.maxSize`
 limits each file however it travels. A client can send a file inline if it fits within
@@ -360,8 +364,17 @@ interface UploadTarget {
   credentials: "omit" | "include";
   /** RFC 3339 timestamp with a time zone. Advisory latest start time for the transfer. */
   expiresAt?: string;
+  /** Sends the file in ordered parts. Requires the append setting. */
+  append?: UploadAppend;
   /** Not used for the transfer. */
   _meta?: { [key: string]: unknown };
+}
+
+interface UploadAppend {
+  /** Positive integer; the largest part in bytes. */
+  maxPartSize: number;
+  /** Positive integer; every part except the last is a multiple of this size. Defaults to 1. */
+  partSizeMultiple?: number;
 }
 
 interface UploadForm {
@@ -445,12 +458,61 @@ Clients:
 - **MUST**, without `form`, send `Content-Type` exactly as `headers` lists it, and **MUST NOT** send
   one that `headers` does not list. Storage can include this header in a signature.
 - **MUST NOT** send more file bytes than the declared `size`.
+- **MUST** use [Append Uploads](#append-uploads) for an `append` target.
 - **SHOULD NOT** start a transfer after `expiresAt`.
 - **MAY** repeat a failed `PUT` to the same target, up to a bound per file, and **MUST NOT**
   automatically resend a `POST` unless they know the target did not apply it.
 - **MUST** treat the call as failed if they receive a second upload request in the logical
   call, and **MUST NOT** transfer to its targets or retry the call.
 - **MUST** finish the upload flow without returning control to the model.
+
+#### Append Uploads
+
+An append target accepts a file in parts. The parts go to the same target in byte order, one at a
+time. The retry still finishes the upload, so append uploads add no finish request.
+
+```json
+{
+  "fileId": "file-1",
+  "url": "https://upload.example.com/u/01JD3V7K2M?sig=...",
+  "headers": { "Content-Type": "application/pdf" },
+  "credentials": "omit",
+  "expiresAt": "2026-11-04T18:30:00Z",
+  "append": { "maxPartSize": 8388608, "partSizeMultiple": 262144 }
+}
+```
+
+For each part, the client sends the target's `method` and `headers`, the part's bytes as the body,
+and a `Content-Range` header as defined in [RFC
+9110](https://www.rfc-editor.org/rfc/rfc9110#section-14.4), with `size` as the complete length. A
+`2xx` response accepts the part.
+
+Clients:
+
+- **MUST** reject an `append` target whose `method` is not `PUT`, or that has `form`, or whose
+  `headers` include `Content-Range`.
+- **MUST** send parts in byte order, and **MUST NOT** send a part until the previous part received
+  a `2xx` response.
+- **MUST** make every part no larger than `maxPartSize`, make every part except the last a multiple
+  of `partSizeMultiple`, and cover every byte of the file.
+- **MAY** resend a part after a failed or unknown response, up to a bound per file.
+- **MUST** fail the transfer if a `409` response lacks a valid `Upload-Offset` header.
+
+If a part's first byte does not match the next byte the target expects, the target **MUST** reject
+the part with `409` and an `Upload-Offset` header containing the expected byte offset. The client
+then continues from that offset. Targets **MUST NOT** append a part twice. They answer a resend of
+an accepted part with `2xx` or with `409` and the current offset. A target that a browser can reach
+**MUST** expose `Upload-Offset` through CORS.
+
+Servers:
+
+- **MUST** keep an `append` target valid for every part of a transfer whose first part started
+  before `expiresAt`, until the `requestState` it was issued under expires.
+- **MUST** apply the same checks to an append target as to a single-request target, including the
+  declared size.
+- **SHOULD** compute a required `digest` as parts arrive, since they arrive in order.
+
+A file sent through an `append` target received a `2xx` response when its final part did.
 
 Clients **MUST** send the retry only if every requested file received a `2xx` response. If a target
 is rejected, a transfer fails, or the user cancels, the client **MUST NOT** send the retry, and
@@ -860,7 +922,7 @@ The reference implementation will include a TypeScript SDK branch with the uploa
 client transfer helper, a reference server in front of an object store, and conformance scenarios
 for inline transfer, out-of-band transfer, a `form` target, target rejection, rejection on metadata,
 a failed transfer with no retry, a size mismatch, a consumed `requestState`, a second upload
-request, and a download.
+request, an append upload, an append offset mismatch, and a download.
 
 ## Open Questions
 
@@ -883,15 +945,19 @@ request, and a download.
    `resource_link` instead? How a tool returns a file that takes a long time to generate is also
    open, and so is whether [Targets](#targets) should keep treating the two directions alike,
    including for redirects.
-7. **Integrity.** `digest` is optional, and a tool that needs it requires it in its schema. A
+7. **Concurrent append.** Can a later revision let parts go in parallel? Some backends require parallel
+   parts to align to a storage block size, and a backend that computes SHA-256 as bytes arrive has to
+   read the file again once parts arrive out of order. Microsoft Graph and Google Drive upload sessions
+   are sequential.
+8. **Integrity.** `digest` is optional, and a tool that needs it requires it in its schema. A
    required digest would detect same-size replacement for every file, but it makes clients read each
    file twice, browsers cannot hash a large file natively, and most backends need a full server
    read. Should it be required?
 
 ## Future Work
 
-- **Chunked and resumable uploads**, for backends with per-request size limits and for interrupted
-  transfers, once a standard is established.
+- **Resumable uploads across calls**, for transfers that outlive a `requestState`, once a standard
+  is established.
 - **Multipart `tools/call`.** An opt-in Streamable HTTP mode that sends files in the same request as
   the call, so a file cannot exist without its call.
 - **Elicitation forms.** Out-of-band upload for `x-mcp-file` fields in `elicitation/create`.
