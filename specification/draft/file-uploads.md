@@ -79,8 +79,7 @@ Servers advertise the extension in the `server/discover` response:
 
 The settings object has the following fields:
 
-- `upload` _(optional)_: The sender supports out-of-band uploads and the `upload_required` result
-  type.
+- `upload` _(optional)_: The sender supports out-of-band uploads.
 - `download` _(optional, clients only)_: The client accepts download targets.
 - `maxInlineBytes` _(optional, servers only)_: The largest total decoded size of inline `data`
   values the server accepts in one request. If `0` or absent, the server does not accept inline
@@ -127,7 +126,7 @@ sequenceDiagram
         alt Rejected on metadata
             S-->>H: CallToolResult {isError: true}
         else Accepted
-            S-->>H: upload_required {uploads, requestState}
+            S-->>H: input_required {requestState, upload targets in _meta}
             H->>T: PUT or POST bytes
             T-->>H: 2xx
             H->>S: same arguments + requestState
@@ -264,11 +263,10 @@ request and in `requestState`, so any instance that can reach the storage can pr
 unsafe to run twice also needs the shared record that [Repeated Retries](#repeated-retries)
 requires.
 
-The flow uses its own result type, `upload_required`, and the retry pattern of [multi round-trip
-requests](https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/mrtr). Core allows
-extensions to add result types, and a client that does not recognize one treats the result as
-invalid. Bytes go over HTTP because storage APIs already accept them that way. An MCP upload method
-would route them through JSON-RPC and the server, before the server could reject the call.
+The flow uses [multi round-trip
+requests](https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/mrtr) (MRTR).
+Bytes go over HTTP because storage APIs already accept them that way. An MCP upload method would
+route them through JSON-RPC and the server, before the server could reject the call.
 
 #### Initial Call
 
@@ -309,35 +307,37 @@ conditional writes accepts the revision or condition as a tool argument.
 
 #### Upload Request
 
-If the server accepts the files, it returns an `UploadRequiredResult`, called an upload request.
+If the server accepts the files, it returns an `InputRequiredResult` with an `uploads` list in
+`_meta`, under the extension identifier. This is called an upload request.
 
 ```json
 {
   "jsonrpc": "2.0",
   "id": 1,
   "result": {
-    "resultType": "upload_required",
-    "uploads": [
-      {
-        "fileId": "file-1",
-        "url": "https://upload.example.com/u/01JD3V7K2M?sig=...",
-        "headers": { "Content-Type": "application/pdf" },
-        "credentials": "omit",
-        "expiresAt": "2026-11-04T18:30:00Z"
+    "resultType": "input_required",
+    "requestState": "...",
+    "_meta": {
+      "io.modelcontextprotocol/files": {
+        "uploads": [
+          {
+            "fileId": "file-1",
+            "url": "https://upload.example.com/u/01JD3V7K2M?sig=...",
+            "headers": { "Content-Type": "application/pdf" },
+            "credentials": "omit",
+            "expiresAt": "2026-11-04T18:30:00Z"
+          }
+        ]
       }
-    ],
-    "requestState": "..."
+    }
   }
 }
 ```
 
 ```typescript
-interface UploadRequiredResult extends Result {
-  resultType: "upload_required";
+interface UploadRequestMeta {
   /** One target for each file the client sends out of band. */
   uploads: UploadTarget[];
-  /** Opaque to the client, which echoes it on the retry. */
-  requestState: string;
 }
 
 interface UploadTarget {
@@ -396,6 +396,7 @@ Servers:
 
 - **MUST** return an upload request only on `tools/call`, and only to a request that declared
   `upload`.
+- **MUST** include `requestState` in an upload request, and **MUST NOT** include `inputRequests`.
 - **MUST** make each `fileId` match one non-empty file argument without `data`.
 - **MUST** list every non-empty file argument without `data` in the upload request, each
   `fileId` once.
@@ -410,8 +411,7 @@ Servers:
 - **MUST** carry earlier `inputResponses` they still need in `requestState`. The retry does not
   repeat them.
 - **MUST** give every `requestState` an expiry, and protect it as
-  [MRTR](https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/mrtr) requires of an
-  `InputRequiredResult`.
+  [MRTR](https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/mrtr) requires.
 - **MUST NOT** allow a target to remain valid after the `requestState` it was issued under expires.
 
 A server issuing targets for large files **SHOULD** choose a `requestState` lifetime that covers a
@@ -428,7 +428,8 @@ Clients:
 
 - **MUST** fail the call unless the upload request lists each non-empty file without `data` exactly
   once, and no other `fileId`.
-- **MUST** fail the call if an upload request's `requestState` is absent, `null`, or not a string.
+- **MUST** fail the call if an upload request has `inputRequests`, or its `requestState` is absent,
+  `null`, or not a string.
 - **MUST** support `form` targets if they declare `upload`.
 - **MUST** send each entry in a `form` target's `fields` as one part, in array order, then send the
   file as the last part, named `fileField`.
@@ -452,7 +453,8 @@ Clients:
   call, and **MUST NOT** transfer to its targets or retry the call.
 - **MUST** finish the upload flow without returning control to the model.
 
-Clients **MUST** send the retry only if every requested file received a `2xx` response. If a target
+MRTR lets a client retry at once when a result has no `inputRequests`. For an upload request,
+clients **MUST** send the retry only if every requested file received a `2xx` response. If a target
 is rejected, a transfer fails, or the user cancels, the client **MUST NOT** send the retry, and
 **SHOULD** stop any other transfer in the logical call. The tool has not run. A gateway that
 performs the transfer itself **MUST** return `isError: true` to its caller. A host **MUST** tell the
@@ -464,8 +466,8 @@ It **MUST NOT** reuse an earlier target or `requestState`.
 #### Retry
 
 When retrying, the client sends a new JSON-RPC `id`, the same tool name and arguments, and echoes
-`requestState` exactly. Clients **MUST NOT** inspect or modify it. Sending `requestState` states
-that every requested file received a `2xx` response:
+`requestState` exactly. Clients **MUST NOT** inspect or modify it. Sending the retry states that
+every requested file received a `2xx` response:
 
 ```json
 {
@@ -666,7 +668,7 @@ Servers can return small files as embedded resources, as defined in the base pro
 ### Targets
 
 These rules apply to every upload and download target. A member whose value is `null` is absent, and
-clients **MUST** ignore `_meta`. Header names are compared case-insensitively.
+clients **MUST** ignore a target's `_meta`. Header names are compared case-insensitively.
 
 Clients **MUST** reject a target that:
 
@@ -777,6 +779,25 @@ Gateways:
 
 Operators **SHOULD NOT** enable this extension behind a gateway that does not implement it.
 
+### SDK Integration
+
+Apart from `path` and `include` targets, this extension can be built as a package on the extension
+points in [SEP-3371](https://github.com/modelcontextprotocol/modelcontextprotocol/pull/3371). The
+extension adds no methods, notifications, result types, or error codes, and `x-mcp-file` is a JSON
+Schema keyword rather than a field on `Tool`.
+
+- **Registration**: The client and the server each declare the extension and its settings.
+- **Client middleware**: Handles an upload request before the SDK retries. It transfers the files,
+  or ends the call if the retry is not allowed. It fetches the downloads the host wants from the
+  final result.
+- **Server middleware**: Returns an upload request instead of running the tool, and checks the
+  retry. It adds its record to the `requestState` of any later `InputRequiredResult`, and adds
+  download targets to the final result.
+
+SEP-3371 leaves HTTP routes to a follow-up SEP, and does not require SDKs to expose the MCP address
+or credential to a package. A server package needs routes to serve `path` targets. A client package
+needs the address for `path` targets and the credential for `include` targets.
+
 ### Errors
 
 Servers **MUST** respond as shown. Conditions on `requestState`, the tool name, arguments, and
@@ -856,11 +877,12 @@ accept.
 
 ## Reference Implementation
 
-The reference implementation will include a TypeScript SDK branch with the upload request and a
-client transfer helper, a reference server in front of an object store, and conformance scenarios
-for inline transfer, out-of-band transfer, a `form` target, target rejection, rejection on metadata,
-a failed transfer with no retry, a size mismatch, a consumed `requestState`, a second upload
-request, and a download.
+The reference implementation will include a TypeScript package built on
+[SEP-3371](https://github.com/modelcontextprotocol/modelcontextprotocol/pull/3371) with the upload
+request and a client transfer helper, a reference server in front of an object store, and
+conformance scenarios for inline transfer, out-of-band transfer, a `form` target, target rejection,
+rejection on metadata, a failed transfer with no retry, a size mismatch, a consumed `requestState`,
+a second upload request, and a download.
 
 ## Open Questions
 
@@ -887,6 +909,10 @@ request, and a download.
    required digest would detect same-size replacement for every file, but it makes clients read each
    file twice, browsers cannot hash a large file natively, and most backends need a full server
    read. Should it be required?
+8. **Secrets in `_meta`.** A target can carry a signed URL, and
+   [SEP-3371](https://github.com/modelcontextprotocol/modelcontextprotocol/pull/3371) says that
+   extensions should not place credentials in `_meta`. Should a custom method return targets
+   instead?
 
 ## Future Work
 
