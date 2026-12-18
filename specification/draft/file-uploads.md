@@ -428,8 +428,10 @@ Clients:
 
 - **MUST** fail the call unless the upload request lists each non-empty file without `data` exactly
   once, and no other `fileId`.
-- **MUST** fail the call if an upload request has `inputRequests`, or its `requestState` is absent,
-  `null`, or not a string.
+- **MUST** fail the call if an upload request's `requestState` is absent, `null`, or not a string.
+- **MUST** fail the call if an upload request includes `inputRequests` with a non-null value,
+  including an empty object (`{}`).
+- **MAY** treat `inputRequests: null` as absent in an upload request.
 - **MUST** support `form` targets if they declare `upload`.
 - **MUST** send each entry in a `form` target's `fields` as one part, in array order, then send the
   file as the last part, named `fileField`.
