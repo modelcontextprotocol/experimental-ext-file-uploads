@@ -978,20 +978,19 @@ part, and a download.
    `resource_link` instead? How a tool returns a file that takes a long time to generate is also
    open, and so is whether [Targets](#targets) should keep treating the two directions alike,
    including for redirects.
-7. **Concurrent append.** Can a later revision let parts go in parallel? Some backends require
-   parallel parts to align to a storage block size, and a backend that computes SHA-256 as bytes
-   arrive has to read the file again once parts arrive out of order. Microsoft Graph and Google
-   Drive upload sessions are sequential.
-8. **Form parts.** Some backends take each part as a `POST` form upload with `Content-Range`. Should
-   a later revision allow `form` on `append` targets?
-9. **Integrity.** `digest` is optional, and a tool that needs it requires it in its schema. A
+7. **Concurrent append.** Can a later revision let parts go in parallel? Backends differ: some
+   require parallel parts to align to a storage block size, while others address parts by number,
+   store each part separately, and check for gaps at finalize. A backend that computes SHA-256 as
+   bytes arrive has to read the file again once parts arrive out of order. Microsoft Graph and
+   Google Drive upload sessions are sequential.
+8. **Integrity.** `digest` is optional, and a tool that needs it requires it in its schema. A
    required digest would detect same-size replacement for every file, but it makes clients read each
    file twice, browsers cannot hash a large file natively, and most backends need a full server
    read. Should it be required?
-10. **Secrets in `_meta`.** A target can carry a signed URL, and
-    [SEP-3371](https://github.com/modelcontextprotocol/modelcontextprotocol/pull/3371) says that
-    extensions should not place credentials in `_meta`. Should a custom method return targets
-    instead?
+9. **Secrets in `_meta`.** A target can carry a signed URL, and
+   [SEP-3371](https://github.com/modelcontextprotocol/modelcontextprotocol/pull/3371) says that
+   extensions should not place credentials in `_meta`. Should a custom method return targets
+   instead?
 
 ## Future Work
 
