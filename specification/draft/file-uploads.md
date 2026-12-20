@@ -640,7 +640,9 @@ Servers:
 - **MUST** add a download target only to the result of a call whose `tools/call` request declared
   `download`, however that result is delivered.
 - **MUST NOT** list a target until the file can be fetched. This extension does not define how a
-  tool waits for a file to exist.
+  tool waits for a file to exist. A tool that uses the [Tasks
+  extension](https://modelcontextprotocol.io/extensions/tasks/overview) lists the target in the
+  `result` of the `completed` task.
 
 The client sends a `GET` to the target's `url` or resolved `path` with `headers`. A `200` response,
 or a `206` response to a range request, indicates success. Clients **MAY** use range requests as
@@ -662,7 +664,8 @@ Clients:
 - **SHOULD NOT** start a download after `expiresAt`. A range request that continues a download is
   not a new start, and a target can still refuse it.
 - **SHOULD** fetch a file they want before returning control to the model, if user or operator
-  policy permits. A target cannot be renewed.
+  policy permits. For a call that became a task, this applies once the task is `completed`. A
+  target cannot be renewed.
 - **MUST NOT** repeat the call automatically.
 
 Servers can return small files as embedded resources, as defined in the base protocol.
@@ -904,9 +907,8 @@ a second upload request, and a download.
    client be able to tell the server it gave up, so the server can release quota and clean up early?
    A later revision can add this behind a capability.
 6. **Download shape.** This draft lists download targets in result `_meta`. Should it use
-   `resource_link` instead? How a tool returns a file that takes a long time to generate is also
-   open, and so is whether [Targets](#targets) should keep treating the two directions alike,
-   including for redirects.
+   `resource_link` instead? Whether [Targets](#targets) should keep treating the two directions
+   alike, including for redirects, is also open.
 7. **Integrity.** `digest` is optional, and a tool that needs it requires it in its schema. A
    required digest would detect same-size replacement for every file, but it makes clients read each
    file twice, browsers cannot hash a large file natively, and most backends need a full server
